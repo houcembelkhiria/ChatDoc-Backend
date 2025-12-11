@@ -1,23 +1,21 @@
 """
-Image Generation Service using Google's Gemini for descriptions 
-and generating visual representations (diagrams, charts, etc.)
+Image Generation Service using Ollama for generating visual representations 
+(diagrams, charts, etc.) - Self-hosted, no cloud dependencies
 """
-import google.generativeai as genai
 from app.config import settings
 import re
-import json
 from typing import Optional, Dict, Any
 
 class ImageGenerationService:
     """Service for generating images and diagrams based on document content"""
     
     def __init__(self):
-        self.model = None
+        self.ollama_service = None
         try:
-            genai.configure(api_key=settings.google_api_key)
-            self.model = genai.GenerativeModel('gemini-1.5-flash')
+            from app.services.ollama_service import get_ollama_service
+            self.ollama_service = get_ollama_service()
         except Exception as e:
-            print(f"ImageGenerationService: Failed to initialize: {e}")
+            print(f"ImageGenerationService: Failed to initialize Ollama: {e}")
     
     def is_image_request(self, query: str) -> bool:
         """Check if the user is requesting an image or diagram"""
@@ -30,7 +28,8 @@ class ImageGenerationService:
     
     def generate_mermaid_diagram(self, query: str, context: str) -> Optional[Dict[str, Any]]:
         """Generate a Mermaid.js diagram based on the query and context"""
-        if not self.model:
+        if not self.ollama_service or not self.ollama_service.is_available():
+            print("ImageGenerationService: Ollama not available for diagram generation")
             return None
         
         prompt = f"""Based on the following document content and user request, generate a Mermaid.js diagram.
@@ -38,26 +37,25 @@ class ImageGenerationService:
 User Request: {query}
 
 Document Content:
-{context[:3000]}
+{context[:2000]}
 
 Generate a Mermaid.js diagram that best represents the information. Choose the most appropriate diagram type:
-- flowchart (for processes, workflows)
-- sequenceDiagram (for interactions, communications)
-- classDiagram (for structures, relationships)
-- erDiagram (for data models)
+- flowchart TD (for processes, workflows)
+- sequenceDiagram (for interactions)
+- classDiagram (for structures)
 - pie (for distributions)
-- gantt (for timelines)
-- mindmap (for concepts)
 
-Return ONLY the Mermaid code, starting with the diagram type declaration (e.g., "flowchart TD" or "pie"). 
+Return ONLY the Mermaid code, starting with the diagram type declaration (e.g., "flowchart TD"). 
 Do not include any markdown code block markers or explanation.
-Make sure the diagram is valid Mermaid.js syntax.
+Keep it simple and ensure valid Mermaid.js syntax.
 
 Mermaid Diagram:"""
 
+        system_prompt = "You are a diagram generator. Output ONLY valid Mermaid.js code, nothing else."
+
         try:
-            response = self.model.generate_content(prompt)
-            mermaid_code = response.text.strip()
+            response = self.ollama_service.generate_content(prompt, system_prompt)
+            mermaid_code = response.strip()
             
             # Clean up the response
             mermaid_code = mermaid_code.replace('```mermaid', '').replace('```', '').strip()
@@ -73,28 +71,28 @@ Mermaid Diagram:"""
     
     def generate_svg_chart(self, query: str, context: str) -> Optional[Dict[str, Any]]:
         """Generate an SVG chart based on the query and context"""
-        if not self.model:
+        if not self.ollama_service or not self.ollama_service.is_available():
             return None
         
-        prompt = f"""Based on the following document content and user request, generate an SVG visualization.
+        prompt = f"""Based on the following content and request, generate a simple SVG visualization.
 
 User Request: {query}
 
 Document Content:
-{context[:2000]}
+{context[:1500]}
 
-Generate a simple, clean SVG visualization. Use basic shapes and text to represent the information clearly.
-The SVG should be self-contained and use inline styles.
-Keep dimensions reasonable (max 600x400).
+Generate a simple, clean SVG visualization. Use basic shapes and text.
+Keep dimensions reasonable (max 400x300).
 
 Return ONLY the SVG code starting with <svg and ending with </svg>.
-Do not include any explanation or markdown.
 
 SVG:"""
 
+        system_prompt = "You are an SVG generator. Output ONLY valid SVG code, nothing else."
+
         try:
-            response = self.model.generate_content(prompt)
-            svg_code = response.text.strip()
+            response = self.ollama_service.generate_content(prompt, system_prompt)
+            svg_code = response.strip()
             
             # Extract SVG if wrapped in anything
             svg_match = re.search(r'<svg[^>]*>.*?</svg>', svg_code, re.DOTALL)
@@ -112,25 +110,28 @@ SVG:"""
     
     def generate_ascii_diagram(self, query: str, context: str) -> Optional[str]:
         """Generate an ASCII art diagram as fallback"""
-        if not self.model:
+        if not self.ollama_service or not self.ollama_service.is_available():
             return None
         
-        prompt = f"""Based on the following content and request, create a simple ASCII art diagram or visualization.
+        prompt = f"""Create a simple ASCII art diagram based on:
 
 Request: {query}
-Content: {context[:1500]}
+Content: {context[:1000]}
 
 Create a clear ASCII diagram using characters like | - + / \\ [ ] < > etc.
-Keep it simple and readable. Use a monospace-friendly format.
+Keep it simple and readable.
 
 ASCII Diagram:"""
 
+        system_prompt = "You are an ASCII art generator. Create simple, clear diagrams."
+
         try:
-            response = self.model.generate_content(prompt)
-            return response.text.strip()
+            response = self.ollama_service.generate_content(prompt, system_prompt)
+            return response.strip()
         except Exception as e:
             print(f"ImageGenerationService: Failed to generate ASCII diagram: {e}")
             return None
 
 # Global instance
 image_service = ImageGenerationService()
+

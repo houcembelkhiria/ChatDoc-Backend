@@ -1,10 +1,10 @@
 from typing import List, Dict, Any, Optional
-import google.generativeai as genai
 from supabase import create_client, Client
 import numpy as np
 from app.config import settings
 from app.services.embedding_service import embedding_service
 from app.services.image_service import image_service
+from app.services.ollama_service import get_ollama_service, OllamaServiceSync
 import json
 import time
 import asyncio
@@ -49,13 +49,12 @@ class RAGService:
     # Class-level rate limiter (10 requests per minute to be safe)
     rate_limiter = RateLimiter(max_requests=10, time_window=60)
     
-    # Fallback models list (will rotate through these on rate limit)
-    FALLBACK_MODELS = [
-        'gemini-1.5-flash',
-        'gemini-1.5-flash-latest', 
-        'gemini-1.5-pro',
-        'gemini-pro',
-        'gemini-1.0-pro',
+    # Lightweight models for limited resources (prioritized)
+    LIGHTWEIGHT_MODELS = [
+        'phi3:mini',        # 2.3GB - Best quality/size ratio
+        'llama3.2:1b',      # 1.3GB - Very fast
+        'qwen2.5:1.5b',     # 1.1GB - Multilingual
+        'gemma2:2b',        # 1.6GB - Google's lightweight model
     ]
     
     def __init__(self):
@@ -69,66 +68,33 @@ class RAGService:
             print(f"RAG Service: Supabase client initialization failed: {e}")
             self.supabase = None
             
-        # Initialize Gemini with multiple models for fallback
-        self.models = []
-        self.current_model_index = 0
+        # Initialize Ollama (Self-hosted LLM)
+        self.ollama_service: OllamaServiceSync = None
+        self.ollama_available = False
         
         try:
-            genai.configure(api_key=settings.google_api_key)
+            self.ollama_service = get_ollama_service(
+                base_url=settings.ollama_base_url,
+                model=settings.ollama_model
+            )
             
-            # List available models (for logging only)
-            try:
-                available_models = []
-                for m in genai.list_models():
-                    if 'generateContent' in m.supported_generation_methods:
-                        available_models.append(m.name)
-                print(f"DEBUG: Available Gemini models: {len(available_models)} found")
-            except Exception as e:
-                print(f"DEBUG: Failed to list models (continuing anyway): {e}")
-            
-            # Initialize ALL fallback models - don't check availability, just try to add them
-            for model_name in self.FALLBACK_MODELS:
-                try:
-                    model = genai.GenerativeModel(model_name)
-                    self.models.append({'name': model_name, 'model': model, 'rate_limited': False})
-                    print(f"RAG Service: Added fallback model: {model_name}")
-                except Exception as e:
-                    print(f"RAG Service: Could not add model {model_name}: {e}")
-            
-            if not self.models:
-                # Last resort - try default
-                self.models.append({'name': 'gemini-pro', 'model': genai.GenerativeModel('gemini-pro'), 'rate_limited': False})
-            
-            print(f"RAG Service: {len(self.models)} models ready for fallback")
-                    
+            # Check if Ollama is available
+            if self.ollama_service.is_available():
+                self.ollama_available = True
+                available_models = self.ollama_service.list_models()
+                print(f"RAG Service: Ollama connected. Available models: {available_models}")
+                print(f"RAG Service: Using model: {settings.ollama_model}")
+            else:
+                print("RAG Service: Ollama server not available. Will retry on first request.")
+                
         except Exception as e:
-            print(f"RAG Service: Google Gemini initialization failed: {e}")
+            print(f"RAG Service: Ollama initialization failed: {e}")
+            print("RAG Service: Make sure Ollama is running (docker-compose up ollama)")
     
     @property
     def model(self):
-        """Get the current active model, skipping rate-limited ones"""
-        if not self.models:
-            return None
-        
-        # Find a non-rate-limited model
-        for i in range(len(self.models)):
-            idx = (self.current_model_index + i) % len(self.models)
-            if not self.models[idx]['rate_limited']:
-                return self.models[idx]['model']
-        
-        # All rate limited - reset and try first
-        for m in self.models:
-            m['rate_limited'] = False
-        return self.models[0]['model'] if self.models else None
-    
-    def mark_current_model_rate_limited(self):
-        """Mark the current model as rate limited and switch to next"""
-        if self.models:
-            self.models[self.current_model_index]['rate_limited'] = True
-            old_name = self.models[self.current_model_index]['name']
-            self.current_model_index = (self.current_model_index + 1) % len(self.models)
-            new_name = self.models[self.current_model_index]['name']
-            print(f"Switching from {old_name} to {new_name} due to rate limit")
+        """Get the Ollama service (for compatibility)"""
+        return self.ollama_service
 
     async def chat(self, message: str, document_id: Optional[str] = None, knowledge_base: Optional[str] = None, module_id: Optional[str] = None, user: Any = None, token: str = None) -> Dict[str, Any]:
         """
@@ -302,89 +268,74 @@ You can copy the Mermaid code above and paste it into any Mermaid-compatible vie
 
     def generate_answer(self, query: str, context_chunks: List[Dict[str, Any]]) -> str:
         """
-        Generate an answer using Gemini based on the retrieved context.
+        Generate an answer using Ollama based on the retrieved context.
         """
-        if not self.model:
-            return "I apologize, but I am unable to generate a response at this time (LLM not configured)."
+        # Check if Ollama is available, try to reconnect if not
+        if not self.ollama_available and self.ollama_service:
+            self.ollama_available = self.ollama_service.is_available()
+        
+        if not self.ollama_service or not self.ollama_available:
+            return """❌ **LLM Not Available**
 
-        # 1. Prepare Context
+The Ollama server is not running. Please start it with:
+```
+docker-compose up ollama
+```
+Or run `ollama serve` if installed locally."""
+
+        # 1. Prepare Context (limit to top 3 chunks, max 2500 chars for balance)
         if context_chunks:
-            context_text = "\n\n".join([chunk['chunk_text'] for chunk in context_chunks])
+            top_chunks = context_chunks[:3]  # Only top 3 most relevant
+            context_text = "\n\n".join([chunk['chunk_text'] for chunk in top_chunks])
+            if len(context_text) > 2500:
+                context_text = context_text[:2500] + "..."
         else:
-            context_text = "No specific document context found."
+            context_text = "No document context found."
 
-        # 2. Construct Prompt
-        prompt = f"""You are an intelligent and versatile AI assistant for a document analysis platform called ChatDoc.
-Your role is to help users understand, analyze, and work with their documents in any way they need.
+        # 2. Construct Prompt (balanced for quality and speed)
+        system_prompt = """You are ChatDoc, an AI assistant for document analysis.
+Answer questions accurately based on the provided context.
+Create quizzes, summaries, or flashcards when asked.
+Use markdown formatting. Be helpful and thorough."""
 
-CAPABILITIES - You CAN and SHOULD:
-1. **Answer Questions**: Provide detailed, accurate answers based on the document content.
-2. **Generate Content**: Create quizzes (QCM/MCQ), flashcards, summaries, study guides, outlines, and any other educational content based on the documents.
-3. **Analyze & Explain**: Break down complex topics, explain concepts, compare information, and provide insights.
-4. **Transform Content**: Reformat information into tables, bullet points, numbered lists, or any structured format.
-5. **Create Practice Materials**: Generate test questions, practice problems, review questions with answers.
-6. **Summarize**: Provide executive summaries, key takeaways, or condensed versions of content.
-
-INSTRUCTIONS:
-- If the user asks for a quiz, QCM, multiple choice questions, or similar, CREATE them based on the document content.
-- If the user asks for a summary, flashcards, or study materials, GENERATE them.
-- Use the document context to ensure accuracy. If creating questions, base them on actual content.
-- Be creative and helpful - your goal is to maximize the user's learning and productivity.
-- Use markdown formatting for better readability (headers, bullet points, bold, code blocks, tables).
-- For quizzes/QCMs, format them clearly with questions, options (A, B, C, D), and provide answers at the end.
-
-CONTEXT FROM DOCUMENTS:
+        user_prompt = f"""Document Context:
 {context_text}
 
-USER REQUEST: {query}
+User Question: {query}
 
-RESPONSE:"""
+Answer:"""
 
-        # 3. Generate Content with retry logic and model fallback
-        max_retries = 5  # More retries since we have multiple models
+        # 3. Generate Content with retry logic
+        max_retries = 3
         base_delay = 1
-        models_tried = 0
         
         for attempt in range(max_retries):
             try:
-                # Rate limiting
+                # Rate limiting (local LLM, but prevents overload)
                 self.rate_limiter.wait_if_needed()
                 
-                current_model = self.model
-                if not current_model:
-                    return "❌ No AI models available. Please check your API configuration."
+                response = self.ollama_service.generate_content(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt
+                )
+                return response
                 
-                response = current_model.generate_content(prompt)
-                return response.text
+            except TimeoutError:
+                if attempt < max_retries - 1:
+                    print(f"Ollama timeout, retrying... ({attempt + 1}/{max_retries})")
+                    time.sleep(base_delay * (attempt + 1))
+                    continue
+                return "⚠️ Response took too long. Try a simpler question or check if Ollama is overloaded."
+                
+            except ConnectionError:
+                self.ollama_available = False
+                return """❌ **Lost Connection to Ollama**
+
+The Ollama server is not responding. Please check:
+1. Is Docker running? `docker ps`
+2. Is Ollama container up? `docker-compose up ollama`"""
                 
             except Exception as e:
-                error_str = str(e).lower()
-                
-                # Check for rate limit errors
-                is_rate_limit = 'rate' in error_str or 'quota' in error_str or '429' in error_str or 'resource_exhausted' in error_str
-                
-                if is_rate_limit:
-                    # Mark current model as rate limited and try next
-                    self.mark_current_model_rate_limited()
-                    models_tried += 1
-                    
-                    if models_tried < len(self.models):
-                        print(f"Rate limit hit. Trying fallback model... (model {models_tried + 1}/{len(self.models)})")
-                        time.sleep(base_delay)
-                        continue
-                    else:
-                        # All models exhausted
-                        return """⚠️ **Rate Limit Reached on All Models**
-
-All available AI models are temporarily at capacity.
-
-**What you can do:**
-1. Wait 2-3 minutes and try again
-2. Upgrade to a paid API plan for higher limits
-3. Try shorter, simpler queries
-
-*Tried {} different models. Please wait a moment and try again.*""".format(len(self.models))
-                
                 print(f"RAG Service: Error generating answer: {e}")
                 import traceback
                 traceback.print_exc()
@@ -393,9 +344,10 @@ All available AI models are temporarily at capacity.
                     time.sleep(base_delay)
                     continue
                     
-                return f"❌ Sorry, I encountered an error while generating a response. Please try again. (Error: {str(e)[:100]})"
+                return f"❌ Error generating response: {str(e)[:100]}"
         
-        return "❌ Failed to generate response after multiple attempts. Please try again later."
+        return "❌ Failed to generate response after multiple attempts."
 
 # Global RAG service instance
 rag_service = RAGService()
+

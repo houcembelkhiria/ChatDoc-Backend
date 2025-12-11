@@ -48,14 +48,13 @@ class NLPService:
     
     def summarize_text(self, text: str, max_length: int = 130, min_length: int = 30) -> str:
         """
-        Generate summary of input text
+        Generate summary of input text using Ollama (self-hosted)
         """
-        # Try Gemini first for speed
-        if settings.google_api_key:
-            try:
-                return self._summarize_with_gemini(text)
-            except Exception as e:
-                print(f"Gemini summarization failed, falling back to local: {e}")
+        # Try Ollama first for self-hosted summarization
+        try:
+            return self._summarize_with_ollama(text)
+        except Exception as e:
+            print(f"Ollama summarization failed, falling back to local: {e}")
 
         if self.summarizer:
             try:
@@ -78,26 +77,18 @@ class NLPService:
             # Mock implementation
             return f"[MOCK SUMMARY] {text[:100]}... (NLP models not installed)"
 
-    def _summarize_with_gemini(self, text: str) -> str:
-        """Summarize using Google Gemini"""
-        import google.generativeai as genai
-        genai.configure(api_key=settings.google_api_key)
+    def _summarize_with_ollama(self, text: str) -> str:
+        """Summarize using self-hosted Ollama"""
+        from app.services.ollama_service import get_ollama_service
         
-        # Simple fallback logic for summarization too
-        model_name = 'gemini-pro'
-        try:
-             # Quick check for 1.5 flash availability
-             for m in genai.list_models():
-                 if 'gemini-1.5-flash' in m.name:
-                     model_name = 'gemini-1.5-flash'
-                     break
-        except:
-             pass
-
-        model = genai.GenerativeModel(model_name)
-        prompt = f"Please provide a concise summary of the following text:\n\n{text}"
-        response = model.generate_content(prompt)
-        return response.text
+        ollama = get_ollama_service()
+        if not ollama.is_available():
+            raise ConnectionError("Ollama not available")
+        
+        prompt = f"Summarize the following text concisely:\n\n{text[:2000]}"
+        system_prompt = "You are a summarization assistant. Provide clear, concise summaries."
+        
+        return ollama.generate_content(prompt, system_prompt)
     
     def extract_entities(self, text: str) -> List[Entity]:
         """

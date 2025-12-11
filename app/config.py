@@ -10,8 +10,12 @@ class Settings(BaseSettings):
     supabase_anon_key: str
     supabase_service_key: str
     
-    # Google Gemini
-    google_api_key: str
+    # Google Gemini (legacy - optional)
+    google_api_key: Optional[str] = None
+    
+    # Ollama (Self-hosted LLM)
+    ollama_base_url: str = "http://ollama:11434"
+    ollama_model: str = "phi3:mini"  # Lightweight model for limited resources
     
     # Application
     environment: str = "development"
